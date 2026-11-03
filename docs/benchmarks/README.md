@@ -28,3 +28,5 @@ Throughput columns show the median of the warm runs and, in parentheses, the bes
 | 7 | [metal](07-metal.md)                   | `c032656` | tinyllama_q4km_metal  | 30.083       | 109                   | 69                    | 64 (64)               | 341.5 (344.6)     | 105.9 (109.1) | 655            | 4.55 |
 | 7 | [metal](07-metal.md)                   | `c032656` | llama32_1b_q4km       | 0.697        | 744                   | 89                    | 110 (98)              | 136.5 (153.1)     | 79.3 (82.1)   | 773            | 4.55 |
 | 7 | [metal](07-metal.md)                   | `c032656` | llama32_1b_q4km_metal | 30.004       | 132                   | 66                    | 74 (65)               | 203.8 (231.6)     | 92.2 (92.3)   | 783            | 4.55 |
+
+[`08-ollama-0.40-recheck.md`](08-ollama-0.40-recheck.md) is not a `bench.py` run: a 2026-11-03 re-check of the README comparison table against Ollama 0.40.13 on Qwen3-0.6B, with warm-vs-warm and first-token-vs-first-token rows. It corrected two rows of the README table.

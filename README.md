@@ -22,42 +22,6 @@ $ ./tinyllama_bin --prompt "The capital of France is" -n 32
 
 The output is byte-for-byte identical to llama.cpp (via Ollama) for the same GGUF under greedy decoding.
 
-## Where it wins, and where it does not
-
-aot-llm is about **first-response latency and packaging**, not raw throughput. Same GGUF, same Apple M1 Pro, 8 threads (details in [`docs/benchmarks/`](docs/benchmarks/README.md)):
-
-| | aot-llm | Ollama / llama.cpp |
-|---|---|---|
-| process start → ready to decode | **0.2–0.8 ms** | 0.5–2.8 s model load, and the server must already be running |
-| chat reply with a fixed system prompt, first token (warm) | **90–160 ms** (baked KV prefix, CPU), **64–74 ms** (Metal) | ~500–780 ms per request (CPU), ~470 ms (Metal) |
-| cold first token (nothing in the page cache) | 0.6–0.7 s | 1.3–4.6 s |
-| resident memory | 614–773 MiB | 766–1586 MiB plus ~40 MiB of server/app |
-| decode, CPU | **113–128 tok/s** | 86–117 tok/s |
-| decode, GPU (`--gpu metal`) | 92–106 tok/s | 139–150 tok/s (Metal) |
-| long prompt evaluation | 200–260 tok/s (CPU), **550–750 tok/s** (Metal) | 410–510 tok/s |
-| process start → ready, GPU | ~25–30 ms (Metal device, kernels from the OS cache, weights mapped) | 0.5–0.8 s model load |
-| deployment | one file, no runtime, no daemon; copy and run; static Linux cross-build | install Ollama, pull the model, keep a server up |
-| models | `llama`, `qwen2`, `qwen3`, `phi3`, `gemma3` architectures, 9 tensor types | every architecture and quantization |
-
-**Good fit:** command-line tools, agents that call a model many times for short answers, edge / serverless / cron jobs where a process spawns, answers and exits, embedding a model in an application (`--lib` gives a static or shared library with a C API; see [`examples/`](examples/)).
-
-**Poor fit:** multi-user chat servers, very long prompts (RAG, documents) on the CPU, machines whose GPU is not an Apple one (only Metal is supported). vLLM and friends solve a different problem (batched GPU serving, cold starts of tens of seconds) and are not comparable for one process answering one request.
-
-## What it does
-
-* **Zero runtime overhead.** The generated program depends only on `std`. Argument parsing, tokenizer, kernels, sampler: all compiled into one static binary (`opt-level=3`, fat LTO, one codegen unit, `panic=abort`, stripped).
-* **Zero-copy weights.** The tensor data section of the GGUF file is copied verbatim into a private read-only section of the executable with the assembler's `.incbin` directive. The loader `mmap`s it like any other segment, so starting the binary costs no I/O; pages are faulted in on first touch. A `--sidecar` mode keeps the weights in a separate file that the binary `mmap`s at startup.
-* **Static code generation.** The compiler reads the model graph from GGUF metadata and emits `model.rs`: a tensor table with byte offsets, and a `forward()` whose per-layer code is unrolled with the kernel for each tensor's quantization type chosen at compile time (`matvec_q4_k`, `matvec_q6_k`, ...). Architecture variations (Qwen2's q/k/v biases, Qwen3's per-head q/k norms, the NEOX RoPE layout) are resolved at compile time too: the generated block only contains the operators the model has. There is no graph interpreter.
-* **SIMD kernels** for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16 and F32 weights: NEON (with `sdot` when available) on ARM64, AVX2 + FMA (+ F16C) on x86_64, scalar fallback. The implementation is picked once at startup, so a binary runs on any CPU of its architecture.
-* **Batched prompt processing.** Prompt tokens go through the model in chunks of up to 64 (`--batch`); each weight row is read once per chunk and multiplied against four activations at a time by 1x4 micro-kernels, so prompt evaluation is compute-bound rather than memory-bound. Results are bit-identical to token-by-token evaluation.
-* **Compile-time KV prefix cache.** `aot-llm compile --system "..."` evaluates the system prompt at build time and embeds its key/value cache in the binary; a chat prompt with that system prompt skips straight to the user turn.
-* **Conversations across processes.** `--save-kv FILE` writes the tokens and KV cache of a run; `--load-kv FILE` continues it (with `--chat`: as the next user turn), so a multi-turn dialogue driven by separate process invocations only ever evaluates the new turn. The C API has `aot_ctx_save` / `aot_ctx_load` and `aot_generate` continues the conversation held in a context.
-* **Output constraints for tools.** `--stop TEXT` ends generation before a string (held back until it is known not to be one), `--choices a,b,c` restricts the answer to exactly one of the given strings by masking the logits along a token trie: classifiers and routers that never need parsing. Both are in the C API too.
-* **Background prefault.** At startup worker threads page the weights in (`madvise` + page touch) while the main thread tokenizes, which shortens cold first-token latency. `--no-prefetch` turns it off.
-* **Single-binary output.** `aot-llm compile` writes a standalone Cargo project and builds it; cross-compiling to `x86_64-unknown-linux-musl` from macOS produces a static ELF.
-* **Library output.** `aot-llm compile --lib` produces `lib<name>.a` (or `--lib shared`: `.dylib` / `.so`) plus `aot_llm.h`: open the model, tokenize, evaluate, read logits, sample, or call one `aot_generate` with a token callback. The weights are embedded the same way, so an application links the model like any other library and still pays nothing at startup. See [Library mode](#library-mode-c-api).
-* **Optional Metal backend.** `aot-llm compile --gpu metal` adds a GPU path for Apple Silicon. The weights section of the executable is handed to Metal without a copy (unified memory), the activation buffers and the KV cache are shared between CPU and GPU, and a decode step is one command buffer of eight kernel dispatches per layer (RoPE, the SwiGLU product and the residual adds are fused into the quantized matrix-vector kernels). Prompt batches run as a simdgroup-matrix GEMM. The frameworks are loaded with `dlopen`, so the binary still links only `libSystem`, runs on the CPU with `--device cpu` and falls back to it when no GPU is available. The kernels are embedded as source and compiled by the system once per machine (cached afterwards).
-
 ## Quick start
 
 Requirements: Rust 1.98+ (the kernels use `vdotq_s32`), a GGUF of a supported architecture: Llama (TinyLlama, Llama 2/3/3.2, Mistral 7B, ...), Qwen2/2.5, Qwen3, Phi-3 (4k-context variants) or Gemma 3. `--model` also takes `hf://org/repo:QUANT` (or `hf://org/repo/file.gguf`): the file is downloaded once into `~/.cache/aot-llm` (`HF_TOKEN` for gated repositories).
@@ -139,6 +103,42 @@ Compiler options (`aot-llm compile --help`): `--model PATH|hf://org/repo[:QUANT|
 
 Debugging: `AOT_DEBUG_COMPARE=1 ./bin ...` re-evaluates the prompt token by token and reports the first KV-cache divergence from the batched path; `--dump-logits` prints the logits of the last prompt token.
 
+## Where it wins, and where it does not
+
+aot-llm is about **first-response latency and packaging**, not raw throughput. Same GGUF, same Apple M1 Pro, 8 threads (details in [`docs/benchmarks/`](docs/benchmarks/README.md)):
+
+|                                                           | aot-llm                                                                   | Ollama / llama.cpp                                           |
+|-----------------------------------------------------------|---------------------------------------------------------------------------|--------------------------------------------------------------|
+| process start → ready to decode                           | **0.2–0.8 ms**                                                            | 0.5–2.8 s model load, and the server must already be running |
+| chat reply with a fixed system prompt, first token (warm) | **90–160 ms** (baked KV prefix, CPU), **64–74 ms** (Metal)                | ~500–780 ms per request (CPU), ~470 ms (Metal)               |
+| cold first token (nothing in the page cache)              | 0.6–0.7 s                                                                 | 1.3–4.6 s                                                    |
+| resident memory                                           | 614–773 MiB                                                               | 766–1586 MiB plus ~40 MiB of server/app                      |
+| decode, CPU                                               | **113–128 tok/s**                                                         | 86–117 tok/s                                                 |
+| decode, GPU (`--gpu metal`)                               | 92–106 tok/s                                                              | 139–150 tok/s (Metal)                                        |
+| long prompt evaluation                                    | 200–260 tok/s (CPU), **550–750 tok/s** (Metal)                            | 410–510 tok/s                                                |
+| process start → ready, GPU                                | ~25–30 ms (Metal device, kernels from the OS cache, weights mapped)       | 0.5–0.8 s model load                                         |
+| deployment                                                | one file, no runtime, no daemon; copy and run; static Linux cross-build   | install Ollama, pull the model, keep a server up             |
+| models                                                    | `llama`, `qwen2`, `qwen3`, `phi3`, `gemma3` architectures, 9 tensor types | every architecture and quantization                          |
+
+**Good fit:** command-line tools, agents that call a model many times for short answers, edge / serverless / cron jobs where a process spawns, answers and exits, embedding a model in an application (`--lib` gives a static or shared library with a C API; see [`examples/`](examples/)).
+
+**Poor fit:** multi-user chat servers, very long prompts (RAG, documents) on the CPU, machines whose GPU is not an Apple one (only Metal is supported). vLLM and friends solve a different problem (batched GPU serving, cold starts of tens of seconds) and are not comparable for one process answering one request.
+
+## What it does
+
+`aot-llm compile` takes a GGUF file and builds a program for that one model. It reads the architecture from the GGUF metadata, writes out the forward pass layer by layer with a kernel chosen for each tensor's quantization type, and compiles the result with LTO into a stripped static binary that depends only on `std`. There is no graph interpreter and nothing to load at run time: the tensor data sits in a read-only section of the executable (via `.incbin`) and the OS maps it lazily like any other segment.
+
+A few things follow from that, and a few more were added on top:
+
+* **It runs on any CPU of its architecture.** NEON and AVX2 kernels (plus a scalar fallback) for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16 and F32, picked once at startup. Prompt tokens go through in batches of up to 64, which makes prompt evaluation several times faster than decoding without changing a bit of the output.
+* **A fixed system prompt costs nothing per call.** `--system "..."` evaluates it at build time and bakes its KV cache into the binary; a chat that starts with it skips straight to the user turn.
+* **Conversations survive across processes.** `--save-kv` writes the state of a run and `--load-kv` picks it up, so a multi-turn dialogue driven by separate invocations only ever evaluates the new turn.
+* **Output can be constrained for tools.** `--stop TEXT` ends generation before a string; `--choices a,b,c` masks the logits so the answer is exactly one of the given strings. Classifiers and routers never need to parse anything.
+* **It can be a library instead.** `--lib` produces a static or shared library plus `aot_llm.h`, weights embedded the same way, and everything above is in the C API too. See [Library mode](#library-mode-c-api).
+* **It can use the GPU on Apple Silicon.** `--gpu metal` adds a Metal path that reads the weights straight from the executable's mapping, no copy, and shares the activations and KV cache with the CPU. The frameworks are `dlopen`ed, so the binary still links only `libSystem` and falls back to the CPU when there is no GPU.
+
+Cross-compiling to `x86_64-unknown-linux-musl` from macOS gives a static ELF, and `--sidecar` keeps the weights in a file next to the binary if a 600 MB executable is unwelcome. The details are in [How it works](#how-it-works).
+
 ## How it works
 
 ```mermaid
@@ -199,14 +199,14 @@ Prompt tokens are processed by `forward_batch` in chunks: every weight row is lo
 
 ### Repository layout
 
-| crate                | role                                                                                                                                                                                |
-|----------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `crates/aot-gguf`    | GGUF v2/v3 parser (header, metadata, tensor descriptors), memory-mapped access, in-memory writer for tests                                                                          |
+| crate                | role                                                                                                                                                                                                                                                |
+|----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `crates/aot-gguf`    | GGUF v2/v3 parser (header, metadata, tensor descriptors), memory-mapped access, in-memory writer for tests                                                                                                                                          |
 | `crates/aot-kernels` | the runtime: quant layouts, SIMD matvec kernels, RMSNorm / RoPE / attention, thread pool, tokenizer, sampler, CLI driver, C API (`capi.rs`), Metal backend (`metal.rs`, `shaders.metal`). Copied verbatim into every generated project as `src/rt/` |
-| `crates/aot-codegen` | graph extraction (`ModelSpec`), tokenizer blob builder, Rust project emitter (binary or library), the C header (`aot_llm.h`), cargo driver                                             |
-| `crates/aot-llm`     | the `aot-llm` CLI: `compile`, `inspect`, `tokenize`                                                                                                                                 |
-| `examples/`          | `cookbook/` (classify, ask, summarize, extract, multi-turn chat, Python batch labelling), `c/main.c` (the C API), `python/` (ctypes binding), `commit-msg/` (a git commit-message generator in one binary) |
-| `scripts/`           | `bench.py` (benchmark harness), `release-binaries.sh` (build the prebuilt model binaries and upload them to the Hub)                                                                 |
+| `crates/aot-codegen` | graph extraction (`ModelSpec`), tokenizer blob builder, Rust project emitter (binary or library), the C header (`aot_llm.h`), cargo driver                                                                                                          |
+| `crates/aot-llm`     | the `aot-llm` CLI: `compile`, `inspect`, `tokenize`                                                                                                                                                                                                 |
+| `examples/`          | `cookbook/` (classify, ask, summarize, extract, multi-turn chat, Python batch labelling), `c/main.c` (the C API), `python/` (ctypes binding), `commit-msg/` (a git commit-message generator in one binary)                                          |
+| `scripts/`           | `bench.py` (benchmark harness), `release-binaries.sh` (build the prebuilt model binaries and upload them to the Hub)                                                                                                                                |
 
 ## Prebuilt model binaries
 
@@ -242,14 +242,14 @@ The model is a process-wide singleton (the library *is* the model); contexts and
 
 The tables below are the initial measurements of the first release. Every later optimisation step is measured with `scripts/bench.py` and recorded under [`docs/benchmarks/`](docs/benchmarks/README.md) (one file per step, cold/warm/chat columns, plus the Ollama reference). Summary of the steps so far (Apple M1 Pro, 8 threads, medians; "chat" = 88-token prompt with a 66-token system prompt for TinyLlama, 70/55 for Llama 3.2):
 
-| step | TinyLlama Q4_K_M chat first token | Llama-3.2-1B chat first token | TinyLlama decode | Llama-3.2-1B decode |
-|---|---|---|---|---|
-| baseline (`bf6f95b`) | 685 ms | 777 ms | 104 tok/s | 61–87 tok/s |
-| batched prompt + 1x4 micro-kernels | 424 ms | 488 ms | 116 tok/s | 83 tok/s |
-| + background prefault | 375 ms (cold first token 652 → 642 ms) | 302 ms (1030 → 711 ms) | 114 tok/s | 93 tok/s |
-| + fused q/k/v, dynamic chunks, `fcvt` scales | 436 ms | 298 ms | **128 tok/s** | **113 tok/s** |
-| + baked system-prompt KV cache (`--system`) | **164 ms** | **90 ms** | 128 tok/s | 113 tok/s |
-| Metal backend (`--gpu metal`), same prompts on the GPU | **64 ms** (+30 ms Metal start-up) | **74 ms** (+30 ms) | 106 tok/s | 92 tok/s |
+| step                                                   | TinyLlama Q4_K_M chat first token      | Llama-3.2-1B chat first token | TinyLlama decode | Llama-3.2-1B decode |
+|--------------------------------------------------------|----------------------------------------|-------------------------------|------------------|---------------------|
+| baseline (`bf6f95b`)                                   | 685 ms                                 | 777 ms                        | 104 tok/s        | 61–87 tok/s         |
+| batched prompt + 1x4 micro-kernels                     | 424 ms                                 | 488 ms                        | 116 tok/s        | 83 tok/s            |
+| + background prefault                                  | 375 ms (cold first token 652 → 642 ms) | 302 ms (1030 → 711 ms)        | 114 tok/s        | 93 tok/s            |
+| + fused q/k/v, dynamic chunks, `fcvt` scales           | 436 ms                                 | 298 ms                        | **128 tok/s**    | **113 tok/s**       |
+| + baked system-prompt KV cache (`--system`)            | **164 ms**                             | **90 ms**                     | 128 tok/s        | 113 tok/s           |
+| Metal backend (`--gpu metal`), same prompts on the GPU | **64 ms** (+30 ms Metal start-up)      | **74 ms** (+30 ms)            | 106 tok/s        | 92 tok/s            |
 
 Decode is now at llama.cpp's CPU speed (117 / 86 tok/s in Ollama), and a chat reply with a baked system prompt starts in about 100 ms instead of 700–1000 ms. The Metal path trades ~30 ms of start-up (loading the frameworks, creating the device, kernels from the OS shader cache, wiring the weights) for prompt evaluation at 550–750 tok/s on 300-token prompts (CPU: 200–260), chat first tokens of 64–74 ms and decoding at 92–106 tok/s on these 1B models, slightly below the CPU path on TinyLlama and a little above it on Llama 3.2 (the GPU kernels reach 75–107 GB/s against llama.cpp's ~115 GB/s). It is the better choice for long prompts and for models the CPU cannot keep up with; details in [`docs/benchmarks/07-metal.md`](docs/benchmarks/07-metal.md). The baseline tables that follow are kept for reference.
 

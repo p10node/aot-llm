@@ -153,14 +153,14 @@ unsafe fn bytes<'a>(p: *const c_char, len: usize) -> Option<&'a [u8]> {
     if p.is_null() {
         return None;
     }
-    Some(if len == 0 { CStr::from_ptr(p).to_bytes() } else { std::slice::from_raw_parts(p as *const u8, len) })
+    Some(if len == 0 { CStr::from_ptr(p).to_bytes() } else { std::slice::from_raw_parts(p.cast::<u8>(), len) })
 }
 
 /// Copy `src` into a caller buffer, returning the full length.
 unsafe fn copy_out(src: &[u8], out: *mut c_char, cap: usize) -> i32 {
     if !out.is_null() && cap > 0 {
         let n = src.len().min(cap);
-        std::ptr::copy_nonoverlapping(src.as_ptr(), out as *mut u8, n);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), out.cast::<u8>(), n);
     }
     src.len() as i32
 }

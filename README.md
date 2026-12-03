@@ -99,7 +99,7 @@ Generated binary options:
     --info               Print model information and exit
 ```
 
-Compiler options (`aot-llm compile --help`): `--model PATH|hf://org/repo[:QUANT|/file.gguf]`, `--lib [static|shared]` (build a model library with the C API instead of an executable; `--output` is then a directory), `--symbol-prefix PFX` (prefix the library's C symbols and header names so several models can be linked into one program), `--gpu metal` (compile the Metal backend in, macOS only), `--system TEXT` / `--prefix TEXT` (bake a KV prefix cache), `--target <triple>`, `--native` (`-C target-cpu=native`), `--sidecar`, `--emit-only` (generate the project without building), `--build-dir`, `--name`, `-j`, `-q`.
+Compiler options (`aot-llm compile --help`): `--model PATH|hf://org/repo[:QUANT|/file.gguf]`, `--lib [static|shared]` (build a model library with the C API instead of an executable; `--output` is then a directory), `--symbol-prefix PFX` (prefix the library's C symbols and header names so several models can be linked into one program), `--gpu metal` (compile the Metal backend in, macOS only), `--system TEXT` / `--prefix TEXT` (bake a KV prefix cache), `--target <triple>` (see [Cross-compiling](#cross-compiling)), `--linker PATH`, `--android-api N`, `--native` (`-C target-cpu=native`), `--sidecar`, `--emit-only` (generate the project without building), `--build-dir`, `--name`, `-j`, `-q`.
 
 Debugging: `AOT_DEBUG_COMPARE=1 ./bin ...` re-evaluates the prompt token by token and reports the first KV-cache divergence from the batched path; `--dump-logits` prints the logits of the last prompt token.
 
@@ -138,7 +138,7 @@ A few things follow from that, and a few more were added on top:
 * **It can be a library instead.** `--lib` produces a static or shared library plus `aot_llm.h`, weights embedded the same way, and everything above is in the C API too. See [Library mode](#library-mode-c-api).
 * **It can use the GPU on Apple Silicon.** `--gpu metal` adds a Metal path that reads the weights straight from the executable's mapping, no copy, and shares the activations and KV cache with the CPU. The frameworks are `dlopen`ed, so the binary still links only `libSystem` and falls back to the CPU when there is no GPU.
 
-Cross-compiling to `x86_64-unknown-linux-musl` from macOS gives a static ELF, and `--sidecar` keeps the weights in a file next to the binary if a 600 MB executable is unwelcome. The details are in [How it works](#how-it-works).
+Cross-compiling to `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` from macOS gives a static ELF (the ARM one also runs on Android phones from `adb shell`), and `--sidecar` keeps the weights in a file next to the binary if a 600 MB executable is unwelcome. The details are in [How it works](#how-it-works).
 
 ## How it works
 
@@ -208,6 +208,8 @@ Prompt tokens are processed by `forward_batch` in chunks: every weight row is lo
 | `crates/aot-llm`     | the `aot-llm` CLI: `compile`, `inspect`, `tokenize`                                                                                                                                                                                                 |
 | `examples/`          | `cookbook/` (classify, ask, summarize, extract, multi-turn chat, Python batch labelling), `c/main.c` (the C API), `python/` (ctypes binding), `commit-msg/` (a git commit-message generator in one binary)                                          |
 | `scripts/`           | `bench.py` (benchmark harness), `release-binaries.sh` (build the prebuilt model binaries and upload them to the Hub)                                                                                                                                |
+| `bench/`             | `bench.py`: decode speed, peak RSS and binary size of any GGUF, measured on this machine, under qemu or on an Android phone over adb (see [`bench/README.md`](bench/README.md))                                                                      |
+| `eval/`              | `vi_seed.jsonl` (30 Vietnamese items, to be written by native speakers) and `score.py`, which runs a compiled model over them and scores the answers (see [`eval/README.md`](eval/README.md))                                                         |
 
 ## Prebuilt model binaries
 
@@ -302,7 +304,7 @@ Decode speed is within ~10% of llama.cpp's CPU path. Prompt evaluation is the kn
   * `crates/aot-kernels/tests/metal.rs` (macOS): every Metal kernel against the CPU operators: the matrix product for all nine weight formats (single vector, batched, partial tiles, residual accumulation), the fused RoPE / gate / RMSNorm variants, RMSNorm, RoPE, attention for 64- and 128-wide heads, SwiGLU; skipped when no Metal device exists;
   * `crates/aot-codegen/tests/tokenizer_blob.rs`: SentencePiece and byte-level BPE round trips through the serialised blob;
   * `crates/aot-llm/tests/e2e.rs`: builds a tiny random GGUF for each architecture (`llama`, `qwen2` with biases, `qwen3` with q/k norms and `q_dim > dim`, `phi3` with fused tensors) that uses all nine weight types, compiles it with the CLI, runs the binary with `--dump-logits` and compares against an f32 reference forward pass (max error 0.0000 on the logits); on macOS it also compiles each model with `--gpu metal` and checks the GPU logits (single-token and batched prompt paths) against the unquantized reference. Further tests compile the model with `--lib`, build a C client against `aot_llm.h` with the system C compiler and check tokens, logits (batched, token by token, and after `aot_ctx_save` / `aot_ctx_load`), `aot_generate` and `choices`; and exercise `--stop`, `--choices` and the `--save-kv` / `--load-kv` continuation (bit-identical to evaluating the whole prompt at once).
-* The same suite runs in CI on Linux x86_64 (AVX2) and macOS Apple Silicon (NEON + Metal), plus a musl cross-build ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+* The same suite runs in CI on Linux x86_64 (AVX2) and macOS Apple Silicon (NEON + Metal), plus a musl cross-build ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). For aarch64 Linux the unit, kernel and end-to-end tests are cross-compiled on x86-64 and run under `qemu-aarch64`, once as a Cortex-A53 (plain NEON kernels) and once with the dot-product extension; an Android executable and libraries are built and linked with the NDK (see [`docs/aarch64.md`](docs/aarch64.md)).
 * Tokenization was checked against llama.cpp ids for the three vocabularies (e.g. Llama 3 `"Hello world"` -> `[128000, 9906, 1917]`, TinyLlama -> `[1, 15043, 3186]`; Qwen uses the Llama 3 regex with single-digit numbers).
 * Greedy generations of the real models matched Ollama 0.34.4 (its bundled llama.cpp) token for token when validated in October 2026: TinyLlama-1.1B, Llama-3.2-1B, Qwen2.5-0.5B-Instruct (Q8_0 and Q4_K_M, the latter mostly `q5_0`) on CPU and Metal, Qwen3-0.6B on CPU and Metal for raw prompts (the chat prompt of this 0.6B model is a low-margin case where llama.cpp's own CPU and Metal backends disagree with each other as well), Phi-3-mini-4k-instruct Q4_K_M (38-token chat reply identical to llama.cpp's CPU output; its Metal output differs from both, as llama.cpp's own does), Gemma-3-1b-it and Gemma-3-4b-it Q4_K_M (raw prompts identical to llama.cpp's CPU output; the chat reply of the 1B model is identical to llama.cpp's *Metal* output and differs from its CPU output, whose GELU goes through ggml's f16 lookup table while aot-llm evaluates the tanh form exactly). Re-checked 2026-11-03 against Ollama 0.40.13: the Qwen3-0.6B raw-prompt CPU output now matches llama.cpp's *Metal* output and differs from its CPU output (llama.cpp's two backends also differ from each other on that prompt); llama.cpp's ARM CPU kernels changed between the two versions. "Identical to llama.cpp" therefore means identical to a given llama.cpp build on prompts where the top two logits are not within rounding of each other; it is not a stable property across llama.cpp releases.
 * The AVX2 kernels were validated by running the test suite under `docker run --platform linux/amd64`; a TinyLlama binary cross-compiled to `x86_64-unknown-linux-musl` runs in the same container (`avx2+f16c`).
@@ -315,7 +317,15 @@ aot-llm compile --model m.gguf --output ./m_linux --target x86_64-unknown-linux-
 file ./m_linux   # ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped
 ```
 
-For `*-musl` targets the generated project links with `rust-lld` and the self-contained musl CRT, so no cross toolchain is needed. Other targets need a linker for that platform (`.cargo/config.toml` in the generated project is the place to set it).
+For `*-musl` targets the generated project links with `rust-lld` and the self-contained musl CRT, so no cross toolchain is needed. That covers 64-bit ARM too:
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+aot-llm compile --model m.gguf --output ./m_arm64 --target aarch64-unknown-linux-musl
+file ./m_arm64   # ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+```
+
+The ARM executable runs on any 64-bit ARM Linux kernel, Android phones included (`adb push`, then run it from `adb shell`). For Android's own libc (an executable or a `--lib` library inside an app), use `--target aarch64-linux-android`: the compiler links with the NDK's clang, found through `ANDROID_NDK_HOME` or the Android SDK, for API level 21 unless `--android-api` says otherwise. Building, running on a phone, testing under qemu and the limits are in [`docs/aarch64.md`](docs/aarch64.md). Other targets need a linker for that platform: `--linker PATH`.
 
 ## Supported models and limits
 

@@ -1,6 +1,7 @@
 //! `aot-llm` command line: compile a GGUF model into a standalone binary.
 
 use anyhow::{bail, Context, Result};
+use aot_codegen::android;
 use aot_codegen::build::{cargo_build, BuildOptions};
 use aot_codegen::emit::{crate_name_from, write_project, EmitOptions, GpuBackend, LibKind};
 use aot_codegen::model::ModelSpec;
@@ -35,9 +36,20 @@ enum Cmd {
         /// Directory for the generated Rust project [default: <output>.build].
         #[arg(long)]
         build_dir: Option<PathBuf>,
-        /// Rust target triple, e.g. x86_64-unknown-linux-musl.
+        /// Rust target triple, e.g. x86_64-unknown-linux-musl,
+        /// aarch64-unknown-linux-musl (static, any 64-bit ARM Linux including
+        /// Android from `adb shell`) or aarch64-linux-android (needs the NDK).
         #[arg(long)]
         target: Option<String>,
+        /// Linker for --target. Android targets use the NDK's clang, found
+        /// through ANDROID_NDK_HOME (or the newest NDK of the Android SDK);
+        /// `*-musl` targets default to the bundled rust-lld.
+        #[arg(long, value_name = "PATH", requires = "target")]
+        linker: Option<PathBuf>,
+        /// Android API level to link for [default: 21, Android 5.0, the first
+        /// with 64-bit ARM; the binary also runs on every later release].
+        #[arg(long, value_name = "LEVEL", requires = "target")]
+        android_api: Option<u32>,
         /// Optimise for the build machine's CPU (-C target-cpu=native). The
         /// binary then only runs on CPUs with the same features.
         #[arg(long)]
@@ -109,12 +121,39 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Compile { model, output, build_dir, target, native, sidecar, emit_only, jobs, quiet, name, system, prefix, gpu, lib, symbol_prefix } => {
+        Cmd::Compile { model, output, build_dir, target, linker, android_api, native, sidecar, emit_only, jobs, quiet, name, system, prefix, gpu, lib, symbol_prefix } => {
+            // Resolve the linker before downloading or parsing anything, so a
+            // missing NDK fails fast.
+            let linker = target_linker(target.as_deref(), linker, android_api)?;
             let model = hub::resolve_model(&model, quiet)?;
-            compile(&model, &output, build_dir, target, native, sidecar, emit_only, jobs, quiet, name, system, prefix, gpu, lib, symbol_prefix)
+            compile(&model, &output, build_dir, target, linker, native, sidecar, emit_only, jobs, quiet, name, system, prefix, gpu, lib, symbol_prefix)
         }
         Cmd::Inspect { model, tensors, metadata } => inspect(&hub::resolve_model(&model, false)?, tensors, metadata),
         Cmd::Tokenize { model, text, no_bos, chat } => tokenize(&hub::resolve_model(&model, false)?, &text, no_bos, chat),
+    }
+}
+
+/// The linker for `target`: the one given, the Android NDK's clang for an
+/// Android target, or none (cargo's default; `rust-lld` for musl targets).
+fn target_linker(target: Option<&str>, linker: Option<PathBuf>, android_api: Option<u32>) -> Result<Option<PathBuf>> {
+    let android = target.is_some_and(android::is_android);
+    if android_api.is_some() && !android {
+        bail!("--android-api applies to Android targets only (e.g. --target aarch64-linux-android)");
+    }
+    if let Some(l) = linker {
+        // Cargo resolves a relative linker path against the generated
+        // project, not the current directory; a bare name is looked up in PATH.
+        if l.components().count() > 1 {
+            return Ok(Some(l.canonicalize().with_context(|| format!("linker {} not found", l.display()))?));
+        }
+        return Ok(Some(l));
+    }
+    match target {
+        Some(t) if android => {
+            let ndk = android::find_ndk()?;
+            Ok(Some(android::clang_in(&ndk, t, android_api.unwrap_or(android::DEFAULT_API))?))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -139,6 +178,7 @@ fn compile(
     output: &Path,
     build_dir: Option<PathBuf>,
     target: Option<String>,
+    linker: Option<PathBuf>,
     native: bool,
     sidecar: bool,
     emit_only: bool,
@@ -233,6 +273,7 @@ fn compile(
         gguf_path: model.clone(),
         compiler_version: aot_codegen::VERSION.to_string(),
         target: target.clone(),
+        linker: linker.clone(),
         prefix_kv_path: None,
         gpu,
         lib: pass1_lib,
@@ -256,7 +297,13 @@ fn compile(
         return Ok(());
     }
 
-    eprintln!("[4/4] cargo build --release{}{}{} ...", target.as_ref().map(|t| format!(" --target {t}")).unwrap_or_default(), if native { " (target-cpu=native)" } else { "" }, if bake { " (pass 1 of 2)" } else { "" });
+    eprintln!(
+        "[4/4] cargo build --release{}{}{}{} ...",
+        target.as_ref().map(|t| format!(" --target {t}")).unwrap_or_default(),
+        linker.as_ref().map(|l| format!(" (linker {})", l.display())).unwrap_or_default(),
+        if native { " (target-cpu=native)" } else { "" },
+        if bake { " (pass 1 of 2)" } else { "" }
+    );
     let mut built = cargo_build(&dir, &crate_name, &BuildOptions { target: target.clone(), jobs, quiet, cargo: None, lib: pass1_lib })?;
 
     if bake {
@@ -309,11 +356,23 @@ fn compile(
             eprintln!("      wrote sidecar weights {} ({}); pass its path in aot_model_params.weights_path", wp.display(), human(spec.data_len));
         }
         let size = std::fs::metadata(&lib_path)?.len();
+        let android = target.as_deref().is_some_and(android::is_android);
         let linux = target.as_deref().map(|t| t.contains("linux")).unwrap_or(cfg!(target_os = "linux"));
-        let extra = if linux { " -lpthread -ldl -lm" } else { "" };
+        // What `rustc --print native-static-libs` lists for the staticlib.
+        let extra = if android {
+            " -ldl -llog -lunwind -lm"
+        } else if linux {
+            " -lpthread -ldl -lm"
+        } else {
+            ""
+        };
+        let cc = match (&linker, android) {
+            (Some(l), true) => l.display().to_string(),
+            _ => "cc".to_string(),
+        };
         let link = match kind {
-            LibKind::Static => format!("cc app.c -I{out} {lib}{extra}", out = output.display(), lib = lib_path.display()),
-            LibKind::Shared => format!("cc app.c -I{out} -L{out} -l{crate_name}{extra}", out = output.display()),
+            LibKind::Static => format!("{cc} app.c -I{out} {lib}{extra}", out = output.display(), lib = lib_path.display()),
+            LibKind::Shared => format!("{cc} app.c -I{out} -L{out} -l{crate_name}{extra}", out = output.display()),
         };
         eprintln!("done: {} ({}) + {}/aot_llm.h in {:.1}s (cargo {:.1}s)\nlink: {link}", lib_path.display(), human(size), output.display(), t0.elapsed().as_secs_f64(), built.elapsed.as_secs_f64());
         return Ok(());

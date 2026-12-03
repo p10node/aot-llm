@@ -24,6 +24,11 @@ pub struct EmitOptions {
     pub compiler_version: String,
     /// Target triple the project will be built for (affects cargo config).
     pub target: Option<String>,
+    /// Linker for `target` (e.g. the Android NDK's
+    /// `aarch64-linux-android21-clang`). `None` keeps the default: `rust-lld`
+    /// with the self-contained CRT for `*-musl` targets, cargo's choice
+    /// otherwise.
+    pub linker: Option<PathBuf>,
     /// Absolute path of a baked KV prefix blob to embed (see `rt/prefix.rs`).
     pub prefix_kv_path: Option<PathBuf>,
     /// GPU backend to compile in (the binary can still run on the CPU).
@@ -975,17 +980,42 @@ pub fn emit_readme(spec: &ModelSpec, opts: &EmitOptions) -> String {
 }
 
 /// Cargo configuration for the generated project: `target-cpu=native` on
-/// request, and self-contained static linking with `rust-lld` for musl
-/// targets so Linux binaries can be produced from any host.
+/// request, an explicit linker for the target when one is given (the
+/// Android NDK's clang), and otherwise self-contained static linking with
+/// `rust-lld` for musl targets so Linux binaries (x86_64 or aarch64) can be
+/// produced from any host.
 pub fn cargo_config(opts: &EmitOptions) -> String {
     let mut c = String::new();
     if opts.native {
         c.push_str("[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n\n");
     }
-    if let Some(t) = opts.target.as_deref().filter(|t| t.contains("-musl")) {
-        c.push_str(&format!("[target.{t}]\nlinker = \"rust-lld\"\nrustflags = [\"-C\", \"target-feature=+crt-static\", \"-C\", \"link-self-contained=yes\"]\n"));
+    let Some(t) = opts.target.as_deref() else {
+        return c;
+    };
+    match &opts.linker {
+        Some(l) => c.push_str(&format!("[target.{t}]\nlinker = {}\n", toml_string(&l.to_string_lossy()))),
+        None if t.contains("-musl") => {
+            c.push_str(&format!("[target.{t}]\nlinker = \"rust-lld\"\nrustflags = [\"-C\", \"target-feature=+crt-static\", \"-C\", \"link-self-contained=yes\"]\n"));
+        }
+        None => {}
     }
     c
+}
+
+/// A TOML basic string (paths may hold backslashes or quotes).
+fn toml_string(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 /// Write the whole project into `dir` (created if needed).

@@ -12,6 +12,7 @@
 //! 4. [`build::cargo_build`] compiles it with `opt-level=3`, fat LTO, a
 //!    single codegen unit, `panic=abort` and stripped symbols.
 
+pub mod android;
 pub mod build;
 pub mod emit;
 pub mod model;

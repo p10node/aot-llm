@@ -11,6 +11,11 @@
 //! * `gemma3`: scaled embedding, q/k norms, post-attention / post-FFN norms,
 //!   GeGLU, sliding-window layers with their own RoPE base and a global
 //!   layer with linear RoPE scaling (6 layers, so one of them is global).
+//!
+//! Cross testing: with `AOT_E2E_TARGET=<triple>` the models are compiled for
+//! that target, and `AOT_E2E_RUNNER` (e.g. `qemu-aarch64 -cpu cortex-a53`)
+//! is put in front of every run of a compiled binary. The checks are the
+//! same; the GPU and C-library tests, which need the host, are skipped.
 
 use aot_codegen::tokenizer::build_blob;
 use aot_gguf::writer::GgufWriter;
@@ -19,8 +24,39 @@ use aot_kernels::quant::{dequant_row, quantize_q8_0, quantize_q8_k, Kind};
 use aot_kernels::quantize::quantize_row;
 use aot_kernels::tokenizer::Tokenizer;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The target the models are compiled for (`AOT_E2E_TARGET`), if not the host.
+fn cross_target() -> Option<String> {
+    std::env::var("AOT_E2E_TARGET").ok().filter(|t| !t.trim().is_empty())
+}
+
+/// `aot-llm compile --model <gguf> --output <out> --quiet`, for the cross
+/// target when one is set.
+fn aot_compile(gguf: &Path, out: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_aot-llm"));
+    c.args(["compile", "--model"]).arg(gguf).arg("--output").arg(out).arg("--quiet");
+    if let Some(t) = cross_target() {
+        c.arg("--target").arg(t);
+    }
+    c
+}
+
+/// A command running the compiled binary `bin`, through `AOT_E2E_RUNNER`
+/// when it is set.
+fn run_bin(bin: &Path) -> Command {
+    let runner = std::env::var("AOT_E2E_RUNNER").unwrap_or_default();
+    let mut words = runner.split_whitespace();
+    match words.next() {
+        Some(prog) => {
+            let mut c = Command::new(prog);
+            c.args(words).arg(bin);
+            c
+        }
+        None => Command::new(bin),
+    }
+}
 
 const DIM: usize = 256;
 const HIDDEN: usize = 512;
@@ -564,25 +600,25 @@ fn compile_run_and_match_reference(cfg: Cfg) {
     assert_eq!(ids.len(), 1 + 6 * repeat, "{ids:?}");
     let expected = quant_reference(&model, &ids);
 
-    let status = Command::new(env!("CARGO_BIN_EXE_aot-llm")).args(["compile", "--model"]).arg(&gguf_path).arg("--output").arg(&out).arg("--quiet").status().expect("running aot-llm");
+    let status = aot_compile(&gguf_path, &out).status().expect("running aot-llm");
     assert!(status.success(), "aot-llm compile failed");
 
     // Both prompt paths (token by token and batched) must match the reference.
     for batch in ["1", "128"] {
-        let run = Command::new(&out).args(["--prompt", &prompt, "--dump-logits", "--quiet", "--batch", batch]).output().expect("running compiled binary");
+        let run = run_bin(&out).args(["--prompt", &prompt, "--dump-logits", "--quiet", "--batch", batch]).output().expect("running compiled binary");
         check_quant_logits(&format!("{} cpu batch {batch}", cfg.arch), &parse_logits(&run), &expected);
     }
 
     // Generation runs and stops cleanly.
-    let gen = Command::new(&out).args(["--prompt", &prompt, "-n", "8", "--tokens", "--quiet", "--threads", "2"]).output().unwrap();
-    assert!(gen.status.success());
+    let gen = run_bin(&out).args(["--prompt", &prompt, "-n", "8", "--tokens", "--quiet", "--threads", "2"]).output().unwrap();
+    assert!(gen.status.success(), "{}", String::from_utf8_lossy(&gen.stderr));
     let n = String::from_utf8_lossy(&gen.stdout).split_whitespace().count();
     assert!((1..=8).contains(&n), "generated {n} tokens");
 
     // Same model with the Metal backend: the GPU uses f32 activations, so it
     // is compared against the unquantized reference.
     #[cfg(target_os = "macos")]
-    {
+    if cross_target().is_none() {
         let out_gpu = tmp.join("tiny_gpu");
         let status = Command::new(env!("CARGO_BIN_EXE_aot-llm")).args(["compile", "--model"]).arg(&gguf_path).arg("--output").arg(&out_gpu).args(["--quiet", "--gpu", "metal"]).status().expect("running aot-llm");
         assert!(status.success(), "aot-llm compile --gpu metal failed");
@@ -694,6 +730,10 @@ int main(int argc, char **argv) {
 
 #[test]
 fn lib_c_api_matches_reference() {
+    if let Some(t) = cross_target() {
+        eprintln!("skipping: the C client would need a C cross compiler for {t}");
+        return;
+    }
     let Ok(cc) = which_cc() else {
         eprintln!("skipping: no C compiler found");
         return;
@@ -774,10 +814,10 @@ fn cli_stop_choices_and_kv_continuation() {
     let gguf_path = tmp.join("tiny.gguf");
     std::fs::write(&gguf_path, &gguf).unwrap();
     let out = tmp.join("tiny_bin");
-    let status = Command::new(env!("CARGO_BIN_EXE_aot-llm")).args(["compile", "--model"]).arg(&gguf_path).arg("--output").arg(&out).arg("--quiet").status().unwrap();
+    let status = aot_compile(&gguf_path, &out).status().unwrap();
     assert!(status.success());
     let run = |args: &[&str]| -> String {
-        let o = Command::new(&out).args(args).output().unwrap();
+        let o = run_bin(&out).args(args).output().unwrap();
         assert!(o.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string()
     };

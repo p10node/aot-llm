@@ -52,6 +52,98 @@ jobs:
           ./target/release/aot-llm compile --model "$GGUF" --output ./tiny_linux --target x86_64-unknown-linux-musl --quiet
           file ./tiny_linux
 
+  aarch64-linux:
+    # Static aarch64 Linux binaries (they also run on Android from `adb
+    # shell`), built on x86-64 and run under qemu-aarch64. `cortex-a53` is an
+    # ARMv8.0 core without the dot-product instructions, like many older
+    # phones, so the plain NEON kernels are used; `max` has them, so the
+    # neon+dotprod kernels are. The numbers the benchmark prints here are the
+    # emulator's, not a phone's: the step only checks that it prints them.
+    name: aarch64 Linux under qemu (-cpu ${{ matrix.cpu }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [cortex-a53, max]
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64 -cpu ${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install qemu-aarch64
+        run: sudo apt-get update && sudo apt-get install -y qemu-user && qemu-aarch64 --version
+      - name: Unit and kernel tests, cross-compiled and run under qemu-aarch64
+        run: cargo test --workspace --release --exclude aot-llm --target aarch64-unknown-linux-musl
+      - name: End-to-end (models compiled for aarch64, logits checked under qemu-aarch64)
+        env:
+          AOT_E2E_TARGET: aarch64-unknown-linux-musl
+          AOT_E2E_RUNNER: qemu-aarch64 -cpu ${{ matrix.cpu }}
+        run: cargo test -p aot-llm --release -- --nocapture
+      - name: Run a cross-compiled model binary
+        run: |
+          GGUF=$(find target -name tiny.gguf -path '*e2e-llama*' | head -1)
+          ./target/release/aot-llm compile --model "$GGUF" --output ./tiny_aarch64 --target aarch64-unknown-linux-musl --quiet
+          file ./tiny_aarch64 | tee /dev/stderr | grep -q "ARM aarch64.*statically linked"
+          qemu-aarch64 -cpu ${{ matrix.cpu }} ./tiny_aarch64 --info | tee info.txt
+          if [ "${{ matrix.cpu }}" = cortex-a53 ]; then grep -E "^kernels: +neon \(" info.txt; else grep -E "^kernels: +neon\+dotprod" info.txt; fi
+          qemu-aarch64 -cpu ${{ matrix.cpu }} ./tiny_aarch64 --prompt "the capital of" -n 16
+      - name: Benchmark prints its three numbers (emulated)
+        run: |
+          python3 bench/bench.py --binary ./tiny_aarch64 --runner "qemu-aarch64 -cpu ${{ matrix.cpu }}" --prompt "the capital of" --tokens 16 --runs 2 --json bench.json | tee bench.txt
+          grep -E "^decode +[0-9.]+ tok/s" bench.txt
+          grep -E "^peak RSS +[0-9]+ MiB" bench.txt
+          grep -E "^binary size +[0-9.]+ MiB" bench.txt
+          grep -q "EMULATED" bench.txt
+
+  android:
+    # Built with the NDK preinstalled on the runner and linked, not run:
+    # executing a bionic binary needs an Android device.
+    name: aarch64 Android (NDK build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint the runtime for Android
+        run: cargo clippy -p aot-kernels -p aot-codegen --all-targets --target aarch64-linux-android -- -D warnings
+      - name: Build the compiler and a tiny model
+        run: |
+          cargo build --release
+          cargo test -p aot-llm --release -- llama_compile_run_and_match_reference
+      - name: Executable and C library for aarch64-linux-android
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          GGUF=$(find target -name tiny.gguf -path '*e2e-llama*' | head -1)
+          ./target/release/aot-llm compile --model "$GGUF" --output ./tiny_android --target aarch64-linux-android --quiet
+          file ./tiny_android | tee /dev/stderr | grep -q "ARM aarch64.*interpreter /system/bin/linker64"
+          ./target/release/aot-llm compile --model "$GGUF" --output ./libtiny --target aarch64-linux-android --lib --name tiny --quiet 2>&1 | tee lib.log
+          # Link examples/c/main.c with exactly the line the compiler printed.
+          LINK=$(sed -n 's/^link: //p' lib.log | sed 's#app\.c#examples/c/main.c -o chat_android#')
+          echo "$LINK" && eval "$LINK"
+          file ./chat_android | tee /dev/stderr | grep -q "ARM aarch64"
+          ./target/release/aot-llm compile --model "$GGUF" --output ./libtiny_so --target aarch64-linux-android --lib shared --name tiny --quiet
+          file ./libtiny_so/libtiny.so | tee /dev/stderr | grep -q "shared object, ARM aarch64"
+
+  scripts:
+    name: bench and eval scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests (fake binaries, fake adb; no model needed)
+        run: |
+          python3 --version
+          python3 -m unittest discover -s bench -p 'test_*.py' -v
+          python3 -m unittest discover -s eval -p 'test_*.py' -v
+      - name: The Vietnamese seed set is well formed
+        run: python3 eval/score.py check eval/vi_seed.jsonl
+
   release:
     name: release
     if: startsWith(github.ref, 'refs/tags/v')

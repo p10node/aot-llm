@@ -39,9 +39,12 @@ impl<T> Buf<T> {
             const PROT_READ: i32 = 1;
             const PROT_WRITE: i32 = 2;
             const MAP_PRIVATE: i32 = 2;
-            #[cfg(target_os = "linux")]
+            // Android is `target_os = "android"`, not "linux", but has the
+            // Linux value (0x1000 there is MAP_DENYWRITE, and the mapping
+            // would fail with EBADF).
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             const MAP_ANON: i32 = 0x20;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             const MAP_ANON: i32 = 0x1000;
             extern "C" {
                 fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;

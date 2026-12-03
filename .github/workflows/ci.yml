@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Manual runs on any branch: gh workflow run ci.yml --ref <branch>
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

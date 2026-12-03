@@ -167,6 +167,9 @@ print({ANSWERS!r}[prompt])
         code, out, _ = call(["report", str(self.seed), str(results), "--quiet", "--json", str(self.dir / "s.json")])
         self.assertEqual(code, 0)
         self.assertIn("manual:       1 of 1 graded, mean grade 1.00", out)
+        # Without a seed argument, the seed `run` recorded in the results is used.
+        code, out2, err = call(["report", str(results), "--quiet"])
+        self.assertEqual((code, out2, err), (0, out, ""))
         s = json.loads((self.dir / "s.json").read_text(encoding="utf-8"))["summary"]
         self.assertEqual(s["by_category"]["kiến thức"], {"n": 3, "strict": 2.0, "ignoring_diacritics": 2.0})
 
@@ -182,6 +185,16 @@ print({ANSWERS!r}[prompt])
         self.assertEqual(code, 0)
         self.assertIn("5 without a result", out)
         self.assertIn("auto-scored:  1/1 (100.0%) strict", out)
+
+    def test_results_from_another_seed_are_flagged(self):
+        # No `_meta` line and no seed argument: scored against the shipped
+        # seed, whose ids these are not, so the report says so.
+        results = self.dir / "other.jsonl"
+        write_jsonl(results, [{"id": "t-01", "output": "Hà Nội"}, {"id": "t-02", "output": "x"}])
+        code, _, err = call(["report", str(results), "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertIn("2 result(s) for ids not in", err)
+        self.assertIn("t-01, t-02", err)
 
 
 if __name__ == "__main__":

@@ -241,13 +241,16 @@ def cmd_run(a):
     return cmd_report(argparse.Namespace(seed=a.seed, results=str(out), json=None, quiet=False))
 
 
-def load_results(path):
+def load_results(path, meta=None):
+    """Results by id; the `_meta` line, if any, goes into `meta`."""
     res = {}
     for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
         r = json.loads(line)
         if "_meta" in r:
+            if meta is not None and isinstance(r["_meta"], dict):
+                meta.update(r["_meta"])
             continue
         if not isinstance(r.get("id"), str) or not isinstance(r.get("output", ""), str):
             raise SeedError(f"{path} line {n}: needs a string id and output")
@@ -298,8 +301,19 @@ def pct(k, n):
 
 
 def cmd_report(a):
-    items = load_valid_seed(a.seed)
-    rows, s = score(items, load_results(a.results))
+    meta = {}
+    results = load_results(a.results, meta)
+    seed = a.seed
+    if seed is None:
+        # The seed the results were made from, when `run` recorded it and it
+        # is still there; otherwise the Vietnamese seed.
+        seed = meta.get("seed") if isinstance(meta.get("seed"), str) and Path(meta["seed"]).is_file() else str(DEFAULT_SEED)
+    items = load_valid_seed(seed)
+    stray = sorted(set(results) - {i["id"] for i in items})
+    if stray:
+        print(f"warning: {len(stray)} result(s) for ids not in {seed} ({', '.join(stray[:5])}{', ...' if len(stray) > 5 else ''}); "
+              "pass the seed they were made from: report SEED RESULTS", file=sys.stderr)
+    rows, s = score(items, results)
     def mark(x):
         if x["status"] == "graded":
             return f"{x['strict']:.1f}"
@@ -345,7 +359,7 @@ def main(argv=None):
     r.add_argument("--timeout", type=float, default=600, help="seconds per item [default: 600]")
     r.set_defaults(fn=cmd_run)
     p = sub.add_parser("report", help="score a results file")
-    p.add_argument("seed", nargs="?", default=str(DEFAULT_SEED))
+    p.add_argument("seed", nargs="?", help="seed file [default: the one recorded in RESULTS by `run`, else eval/vi_seed.jsonl]")
     p.add_argument("results")
     p.add_argument("--json", help="also write the scores to this file")
     p.add_argument("--quiet", action="store_true", help="summary only")

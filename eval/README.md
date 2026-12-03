@@ -28,7 +28,7 @@ Trường lạ (ví dụ gõ nhầm `answer` thay vì `answers`) bị `check` b�
 
 * `exact`: toàn bộ câu trả lời phải trùng một đáp án. Dùng khi prompt yêu cầu trả lời đúng một từ, một cụm từ hay một câu ("Chỉ trả lời tên tỉnh.").
 * `contains`: câu trả lời chứa một đáp án như một cụm từ trọn vẹn. Không khớp nửa từ: `Nộ` không khớp `Nội`, `Hoa` không khớp `Hoá`.
-* `choice`: mô hình chạy với `--choice` cho từng lựa chọn nên chỉ có thể trả lời đúng một lựa chọn; đúng nếu đó là đáp án.
+* `choice`: mô hình chạy với `--choice` cho từng lựa chọn nên chỉ có thể trả lời đúng một lựa chọn; đúng nếu đó là đáp án. Câu trả lời bị ép bắt đầu ngay bằng một lựa chọn, và lựa chọn được quyết định dần theo từng token (greedy), không phải bằng cách so xác suất của cả cụm. Vì vậy prompt phải yêu cầu trả lời chỉ bằng nhãn, ví dụ "Chỉ trả lời đúng một nhãn: tích cực, tiêu cực hoặc trung tính." Khi chạy thử câu vd-2 dưới đây với ba mô hình nhỏ mà thiếu câu yêu cầu đó, hai mô hình trả lời tự do là "tiêu cực" nhưng khi bị ép thì lại chọn nhãn khác. Thêm câu yêu cầu vào thì nhãn bị ép trùng với câu trả lời tự do ở cả ba mô hình.
 * `manual`: câu trả lời tự do (viết tin nhắn, tóm tắt, giải thích). Người bản ngữ chấm từ 0 đến 1 vào trường `grade` của file kết quả. Ghi tiêu chí chấm trong `notes`.
 
 ### So khớp
@@ -39,7 +39,7 @@ Trước khi so, câu trả lời và đáp án được chuẩn hoá:
 * hai kiểu đặt dấu thanh đều đúng: `hòa` = `hoà`, `thủy` = `thuỷ`, `khỏe` = `khoẻ`;
 * bỏ khoảng trắng thừa và dấu câu ở đầu và cuối.
 
-Dấu thanh và dấu mũ **không** được bỏ qua: "Ha Noi" là sai với đáp án "Hà Nội". Báo cáo có thêm một điểm "bỏ dấu" chỉ để chẩn đoán (mô hình biết đáp án nhưng viết sai chính tả); kết quả là điểm có dấu.
+Dấu thanh và dấu mũ **không** được bỏ qua: "Ha Noi" là sai với đáp án "Hà Nội". Báo cáo có thêm một điểm "bỏ dấu" chỉ để chẩn đoán (mô hình biết đáp án nhưng viết sai chính tả); kết quả là điểm có dấu. Với câu thêm dấu, điểm bỏ dấu không nói lên gì: chỉ cần chép lại câu không dấu trong đề là đã "đúng".
 
 ## Hướng dẫn viết câu
 
@@ -70,7 +70,7 @@ Chỉ là gợi ý; người viết quyết định.
 
 ```json
 {"id": "vd-1", "category": "kiến thức", "prompt": "Thủ đô của Việt Nam là thành phố nào? Chỉ trả lời tên thành phố.", "scoring": "exact", "answers": ["Hà Nội"], "author": "AB", "reviewer": "CD", "notes": ""}
-{"id": "vd-2", "category": "phân loại", "prompt": "Câu sau mang sắc thái tích cực, tiêu cực hay trung tính? \"Quán phục vụ chậm, chờ cả tiếng chưa có món.\"", "scoring": "choice", "choices": ["tích cực", "tiêu cực", "trung tính"], "answers": ["tiêu cực"], "author": "AB", "reviewer": "CD", "notes": ""}
+{"id": "vd-2", "category": "phân loại", "prompt": "Câu sau mang sắc thái tích cực, tiêu cực hay trung tính? \"Quán phục vụ chậm, chờ cả tiếng chưa có món.\" Chỉ trả lời đúng một nhãn: tích cực, tiêu cực hoặc trung tính.", "scoring": "choice", "choices": ["tích cực", "tiêu cực", "trung tính"], "answers": ["tiêu cực"], "author": "AB", "reviewer": "CD", "notes": ""}
 {"id": "vd-3", "category": "chính tả", "prompt": "Viết lại câu sau với đầy đủ dấu, không giải thích: \"hom nay troi mua to qua\"", "scoring": "exact", "answers": ["Hôm nay trời mưa to quá."], "author": "AB", "reviewer": "CD", "notes": ""}
 {"id": "vd-4", "category": "việc thường ngày", "prompt": "Viết một tin nhắn ngắn, lịch sự xin phép sếp nghỉ chiều nay để đưa con đi khám bệnh.", "scoring": "manual", "answers": [], "author": "AB", "reviewer": "CD", "notes": "1: lịch sự, đủ lý do và thời gian, tự nhiên; 0.5: đủ ý nhưng gượng; 0: sai yêu cầu hoặc sai ngữ pháp nặng"}
 ```
@@ -88,6 +88,7 @@ python3 eval/score.py run --binary ./qwen3 --out eval/results/qwen3-0.6b.jsonl
 
 # Điền "grade" (0 đến 1) cho các câu manual trong file kết quả, rồi tính lại điểm
 python3 eval/score.py report eval/results/qwen3-0.6b.jsonl
+# (dùng bộ đề mà `run` đã ghi trong file kết quả; bộ đề khác: report SEED RESULTS)
 ```
 
 `run` không ghi đè file kết quả đã có (có thể đang chứa điểm chấm tay) trừ khi có `--force`. File kết quả có điểm chấm tay nên được commit cùng bộ đề. `report` chấm được cả file kết quả do hệ thống khác sinh ra (mỗi dòng `{"id": ..., "output": ...}`), nên có thể so sánh với mô hình chạy bằng công cụ khác trên cùng bộ đề.

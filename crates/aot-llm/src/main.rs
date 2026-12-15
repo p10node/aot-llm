@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod hub;
+mod qwen4;
 
 #[derive(Parser)]
 #[command(name = "aot-llm", version, about = "Ahead-of-time compiler for GGUF LLMs: one model in, one native executable out")]
@@ -23,6 +24,23 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
+    /// Build a Qwen4 text executable using external GGUF shards and llama.cpp.
+    CompileQwen4 {
+        /// First of two qwen4exp GGUF shards.
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// VRAM budget in GiB, including scratch space.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=1024))]
+        vram: u32,
+        /// llama.cpp source tree matching the shared libraries.
+        #[arg(long)]
+        llama_src: PathBuf,
+        /// Directory containing llama, ggml and ggml-base libraries.
+        #[arg(long)]
+        llama_lib: PathBuf,
+    },
     /// Compile a GGUF model into a standalone executable.
     Compile {
         /// Path to the quantized GGUF model, or `hf://org/repo:QUANT`
@@ -121,6 +139,7 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::CompileQwen4 { model, output, vram, llama_src, llama_lib } => qwen4::compile(&model, &output, vram, &llama_src, &llama_lib),
         Cmd::Compile { model, output, build_dir, target, linker, android_api, native, sidecar, emit_only, jobs, quiet, name, system, prefix, gpu, lib, symbol_prefix } => {
             // Resolve the linker before downloading or parsing anything, so a
             // missing NDK fails fast.

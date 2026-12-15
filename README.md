@@ -103,6 +103,21 @@ Compiler options (`aot-llm compile --help`): `--model PATH|hf://org/repo[:QUANT|
 
 Debugging: `AOT_DEBUG_COMPARE=1 ./bin ...` re-evaluates the prompt token by token and reports the first KV-cache divergence from the batched path; `--dump-logits` prints the logits of the last prompt token.
 
+### Experimental Qwen4 text backend
+
+`compile-qwen4` targets the two-shard [Qwen4-35B-A3B UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M) layout (`qwen4exp`). It compiles GPU placement options from the GGUF tensor sizes into a C++17 executable. Inference and tokenization use shared [llama.cpp b12977](https://github.com/ggml-org/llama.cpp/releases/tag/b12977) libraries at runtime. This backend requires the original GGUF files and does not emit a standalone Rust forward pass.
+
+With matching llama.cpp headers and libraries, a GNU-compatible C++ compiler (`CXX`, default `g++`) and both shards in the same folder:
+
+```sh
+aot-llm compile-qwen4 --model ./Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --llama-src ./llama.cpp --llama-lib ./bin --vram 8 --output ./bin/qwen4.exe
+./bin/qwen4.exe --info
+./bin/qwen4.exe --prompt "What is a prime number?" -n 64
+```
+
+Use the Windows x64 DLLs with MinGW-w64, or put the shared libraries on the loader path on Linux. Keep the backend plugins beside the executable. The runtime chooses one GPU, or accepts `--device CUDA0`, `--device Vulkan0` or `--device cpu`. It caps the weight budget at the smaller of the requested GiB and reported free VRAM, reserving 1.5 GiB for runtime allocations. This estimate is not a hard memory limit. Remaining experts run on the CPU and the Engram table is mapped on demand. Use `--weights` if the same shards move. Text only, greedy decoding, 4096-token context, thinking disabled. Use `--raw` to bypass chat formatting.
+
 ## Where it wins, and where it does not
 
 aot-llm is about **first-response latency and packaging**, not raw throughput. Same GGUF, same Apple M1 Pro, 8 threads, Ollama 0.34.4 unless noted (details in [`docs/benchmarks/`](docs/benchmarks/README.md)). Each row compares like with like: warm against warm, cold against cold, first token against first token. (An earlier version of this table set aot-llm's first token against Ollama's time for a whole 64-token request and its warm process start against Ollama's cold model load; both comparisons were wrong and were replaced on 2026-11-03, see [`docs/benchmarks/08-ollama-0.40-recheck.md`](docs/benchmarks/08-ollama-0.40-recheck.md).)
